@@ -1,0 +1,464 @@
+name: Free Cloud RDP Windows Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_hours:
+        description: 'Duration in hours (1-6)'
+        required: false
+        default: '4'
+      os_type:
+        description: 'OS Distribution (windows)'
+        required: false
+        default: 'windows'
+      pat_token:
+        description: 'GitHub PAT Token (optional fallback for status updates)'
+        required: false
+        default: ''
+      preinstall_apps:
+        description: 'Comma-separated apps: chrome, vscode, git, 7zip, telegram'
+        required: false
+        default: 'chrome'
+      custom_password:
+        description: 'RDP Login Password'
+        required: false
+        default: 'FastTransfer2026!'
+
+permissions:
+  contents: read
+  statuses: write
+  actions: read
+
+jobs:
+  run-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v5
+
+      - name: Enable Windows Remote Desktop (RDP)
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 1
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "MinEncryptionLevel" -Value 1 -ErrorAction SilentlyContinue
+
+          try {
+            Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction Stop
+          } catch {
+            Write-Host "Fallback: Creating explicit RDP firewall rules for port 3389..."
+            if (-not (Get-NetFirewallRule -Name "OMNI-RDP-TCP-3389" -ErrorAction SilentlyContinue)) {
+              New-NetFirewallRule -Name "OMNI-RDP-TCP-3389" -DisplayName "OMNI RDP TCP 3389" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 3389 | Out-Null
+            }
+            if (-not (Get-NetFirewallRule -Name "OMNI-RDP-UDP-3389" -ErrorAction SilentlyContinue)) {
+              New-NetFirewallRule -Name "OMNI-RDP-UDP-3389" -DisplayName "OMNI RDP UDP 3389" -Enabled True -Direction Inbound -Protocol UDP -Action Allow -LocalPort 3389 | Out-Null
+            }
+          }
+
+          New-Item -Path "HKLM:\Software\Policies\Microsoft\Windows NT\Terminal Services" -Force -ErrorAction SilentlyContinue | Out-Null
+          Set-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows NT\Terminal Services" -Name "MaxMonitors" -Value 1 -Force -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path "HKLM:\Software\Policies\Microsoft\Windows NT\Terminal Services" -Name "SelectTransport" -Value 1 -Force -ErrorAction SilentlyContinue
+
+          Restart-Service termservice -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+
+          # Verify port 3389 is listening
+          $listening = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+          if (-not $listening) {
+            Start-Service termservice -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+            $listening = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+          }
+          if ($listening) {
+            Write-Host "RDP service is listening on port 3389."
+          } else {
+            Write-Host "WARNING: Port 3389 listener not yet confirmed; continuing..."
+          }
+
+      - name: Create Cloud User
+        shell: pwsh
+        env:
+          INPUT_CUSTOM_PASSWORD: ${{ github.event.inputs.custom_password }}
+        run: |
+          $rawPass = $env:INPUT_CUSTOM_PASSWORD
+          if ([string]::IsNullOrWhiteSpace($rawPass)) {
+            $rawPass = "FastTransfer2026!"
+          }
+          Write-Host "::add-mask::$rawPass"
+
+          $Password = ConvertTo-SecureString $rawPass -AsPlainText -Force
+          $existing = Get-LocalUser -Name "CloudUser" -ErrorAction SilentlyContinue
+
+          try {
+            if ($existing) {
+              Set-LocalUser -Name "CloudUser" -Password $Password -PasswordNeverExpires $true
+              Enable-LocalUser -Name "CloudUser" -ErrorAction SilentlyContinue
+              Write-Host "Updated existing CloudUser password."
+            } else {
+              New-LocalUser -Name "CloudUser" -Password $Password -FullName "Cloud User" -Description "OMNI Cloud RDP User" -PasswordNeverExpires | Out-Null
+              Write-Host "Created local user CloudUser."
+            }
+          } catch {
+            Write-Error "Failed to configure CloudUser password. Ensure the password meets Windows complexity requirements (8+ chars with uppercase, lowercase, number, and symbol). Detail: $($_.Exception.Message)"
+            exit 1
+          }
+
+          foreach ($grp in @("Administrators", "Remote Desktop Users")) {
+            try {
+              $members = Get-LocalGroupMember -Group $grp -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+              if (-not ($members -match '(^|\\)CloudUser$')) {
+                Add-LocalGroupMember -Group $grp -Member "CloudUser" -ErrorAction Stop
+              }
+            } catch {
+              Write-Host "Group note ($grp): $($_.Exception.Message)"
+            }
+          }
+
+      - name: Launch Background Software Stack Installer
+        shell: pwsh
+        env:
+          INPUT_PREINSTALL_APPS: ${{ github.event.inputs.preinstall_apps }}
+        run: |
+          $reqApps = $env:INPUT_PREINSTALL_APPS
+          if ($null -eq $reqApps) { $reqApps = "chrome" }
+
+          $installerScript = @'
+          param([string]$reqApps)
+          $ErrorActionPreference = "SilentlyContinue"
+          $apps = $reqApps.ToLower().Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $desktop = "C:\Users\CloudUser\Desktop"
+          New-Item -ItemType Directory -Force -Path $desktop | Out-Null
+
+          $batLines = @(
+            "@echo off",
+            "title Direct OMNI Cloud RDP System",
+            "cls",
+            "echo ==============================================================",
+            "echo           WELCOME TO YOUR OMNI CLOUD RDP!                     ",
+            "echo ==============================================================",
+            "echo  - High-Speed Gigabit Cloud Connection Active",
+            "echo  - Windows Server Cloud Workstation",
+            "echo  - Pre-installed Stack: $reqApps",
+            "echo ==============================================================",
+            "echo.",
+            "pause"
+          )
+          Set-Content -Path "$desktop\Welcome_To_Cloud_RDP.bat" -Value $batLines
+
+          if ($apps -contains "chrome" -or $apps -contains "all") {
+            try {
+              $installer = "$env:TEMP\chrome_installer.exe"
+              Invoke-WebRequest "https://dl.google.com/chrome/install/latest/chrome_installer.exe" -OutFile $installer -UseBasicParsing
+              Start-Process $installer -ArgumentList "/silent /install" -Wait
+            } catch {}
+          }
+
+          if ($apps -contains "7zip" -or $apps -contains "all") {
+            try {
+              $sevenZip = "$env:TEMP\7z_installer.exe"
+              Invoke-WebRequest "https://www.7-zip.org/a/7z2409-x64.exe" -OutFile $sevenZip -UseBasicParsing
+              Start-Process $sevenZip -ArgumentList "/S" -Wait
+            } catch {}
+          }
+
+          if ($apps -contains "vscode" -or $apps -contains "all") {
+            try {
+              $vscodeInstaller = "$env:TEMP\vscode_setup.exe"
+              Invoke-WebRequest "https://update.code.visualstudio.com/latest/win32-x64-user/stable" -OutFile $vscodeInstaller -UseBasicParsing
+              Start-Process $vscodeInstaller -ArgumentList "/verysilent /mergetasks=!runcode" -Wait
+            } catch {}
+          }
+
+          if ($apps -contains "telegram" -or $apps -contains "all") {
+            try {
+              $tg = "$env:TEMP\tsetup.exe"
+              Invoke-WebRequest "https://telegram.org/dl/desktop/win64" -OutFile $tg -UseBasicParsing
+              Start-Process $tg -ArgumentList "/VERYSILENT /NORESTART" -Wait
+            } catch {}
+          }
+          '@
+
+          $scriptPath = Join-Path $env:RUNNER_TEMP "omni_install_apps.ps1"
+          Set-Content -Path $scriptPath -Value $installerScript -Encoding UTF8
+
+          Start-Process -FilePath "pwsh.exe" -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$scriptPath`"", "-reqApps", "`"$reqApps`""
+          Write-Host "Software stack installer launched asynchronously ($reqApps)."
+
+      - name: Start Resilient RDP Tunnel & Maintain Session
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PAT_TOKEN: ${{ github.event.inputs.pat_token }}
+          INPUT_DURATION_HOURS: ${{ github.event.inputs.duration_hours }}
+          INPUT_CUSTOM_PASSWORD: ${{ github.event.inputs.custom_password }}
+        run: |
+          set -u
+
+          if [ -n "${INPUT_CUSTOM_PASSWORD:-}" ]; then
+            echo "::add-mask::$INPUT_CUSTOM_PASSWORD"
+          fi
+
+          # Create non-interactive empty askpass helper for Pinggy SSH tunnels
+          ASKPASS_SCRIPT="/tmp/omni_askpass.sh"
+          cat << 'EOF' > "$ASKPASS_SCRIPT"
+          #!/bin/sh
+          echo ""
+          EOF
+          chmod +x "$ASKPASS_SCRIPT"
+          export SSH_ASKPASS="$ASKPASS_SCRIPT"
+          export SSH_ASKPASS_REQUIRE=force
+          export DISPLAY="dummy:0"
+
+          TUNNEL_PID=""
+          TUNNEL_ADDR=""
+          TUNNEL_PROVIDER=""
+
+          cleanup_tunnel() {
+            if [ -n "${TUNNEL_PID:-}" ]; then
+              kill "$TUNNEL_PID" 2>/dev/null || true
+              wait "$TUNNEL_PID" 2>/dev/null || true
+              TUNNEL_PID=""
+            fi
+          }
+
+          publish_status() {
+            local addr="$1"
+            local provider="$2"
+            local payload_run="{\"state\":\"success\",\"context\":\"RDP-RUN-${GITHUB_RUN_ID}\",\"description\":\"${addr}\",\"target_url\":\"http://${addr}\"}"
+            local payload_ep="{\"state\":\"success\",\"context\":\"RDP-ENDPOINT\",\"description\":\"${addr}\",\"target_url\":\"http://${addr}\"}"
+
+            for tok in "${GITHUB_TOKEN:-}" "${INPUT_PAT_TOKEN:-}"; do
+              [ -z "$tok" ] && continue
+              local code
+              code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+                -H "Authorization: Bearer $tok" \
+                -H "Accept: application/vnd.github.v3+json" \
+                -H "Content-Type: application/json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+                -d "$payload_run" || echo "000")
+              if [ "$code" = "200" ] || [ "$code" = "201" ]; then
+                curl -s -o /dev/null -X POST \
+                  -H "Authorization: Bearer $tok" \
+                  -H "Accept: application/vnd.github.v3+json" \
+                  -H "Content-Type: application/json" \
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+                  -d "$payload_ep" || true
+                echo "Published live commit status ($provider): $addr"
+                return 0
+              fi
+              echo "Commit status post returned HTTP $code; trying fallback token if available..."
+            done
+            echo "WARNING: Could not post commit status; client will still detect endpoint from logs."
+            return 1
+          }
+
+          write_banner_and_summary() {
+            local addr="$1"
+            local provider="$2"
+            local refreshed="${3:-false}"
+            echo ""
+            echo "=========================================================="
+            if [ "$refreshed" = "true" ]; then
+              echo "       WINDOWS RDP TUNNEL ROTATED / REFRESHED!            "
+            else
+              echo "       WINDOWS RDP IS READY TO CONNECT!                   "
+            fi
+            echo "=========================================================="
+            echo "  RDP Address : $addr"
+            echo "  Provider    : $provider"
+            echo "  Username    : CloudUser"
+            echo "  Password    : ******** (Configured in Client UI)"
+            echo "=========================================================="
+
+            cat << EOF > rdp_connection.json
+          {
+            "address": "${addr}",
+            "provider": "${provider}",
+            "username": "CloudUser",
+            "run_id": "${GITHUB_RUN_ID}",
+            "os": "windows"
+          }
+          EOF
+
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "## 🚀 Windows Cloud RDP is Online!"
+                echo ""
+                echo "| Property | Value |"
+                echo "| :--- | :--- |"
+                echo "| **RDP Address** | \`${addr}\` |"
+                echo "| **Tunnel Provider** | \`${provider}\` |"
+                echo "| **Username** | \`CloudUser\` |"
+                echo "| **Status** | Active & Listening (Password in Client UI) |"
+              } > "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          try_pinggy() {
+            local host="$1"
+            local label="$2"
+            for attempt in 1 2; do
+              echo "[$label] Attempt $attempt connecting to tcp@${host}:443..."
+              rm -f tunnel_out.log tunnel_err.log
+              ssh -p 443 \
+                -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=8 \
+                -o ServerAliveInterval=30 \
+                -o ServerAliveCountMax=3 \
+                -o ExitOnForwardFailure=yes \
+                -R 0:127.0.0.1:3389 \
+                -T "tcp@${host}" < /dev/null > tunnel_out.log 2> tunnel_err.log &
+              TUNNEL_PID=$!
+
+              for i in $(seq 1 20); do
+                sleep 1
+                if grep -Eoq 'tcp://[a-zA-Z0-9._-]+:[0-9]+' tunnel_out.log tunnel_err.log 2>/dev/null; then
+                  local raw
+                  raw=$(grep -Eo 'tcp://[a-zA-Z0-9._-]+:[0-9]+' tunnel_out.log tunnel_err.log | head -n 1)
+                  TUNNEL_ADDR="${raw#tcp://}"
+                  TUNNEL_PROVIDER="$label"
+                  return 0
+                fi
+                if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                  echo "[$label] Process exited early on attempt $attempt."
+                  cat tunnel_err.log 2>/dev/null | tail -n 10
+                  break
+                fi
+              done
+
+              echo "[$label] Attempt $attempt timed out. Retrying..."
+              cleanup_tunnel
+              sleep 1
+            done
+            return 1
+          }
+
+          try_bore() {
+            echo "[Bore] Checking if bore.pub:7835 is reachable..."
+            if ! timeout 3 bash -c 'echo > /dev/tcp/bore.pub/7835' 2>/dev/null; then
+              echo "[Bore] bore.pub:7835 unreachable; skipping quickly."
+              return 1
+            fi
+
+            if [ ! -f "./bore/bore.exe" ]; then
+              echo "[Bore] Downloading bore v0.6.0..."
+              curl -fsSL -o bore.zip "https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip" || return 1
+              mkdir -p bore
+              unzip -oq bore.zip -d bore || return 1
+            fi
+
+            for attempt in 1 2; do
+              echo "[Bore] Attempt $attempt connecting to bore.pub..."
+              rm -f tunnel_out.log tunnel_err.log
+              ./bore/bore.exe local 3389 --to bore.pub > tunnel_out.log 2> tunnel_err.log &
+              TUNNEL_PID=$!
+
+              for i in $(seq 1 12); do
+                sleep 1
+                if grep -Eoq 'listening at [a-zA-Z0-9._-]+:[0-9]+' tunnel_out.log tunnel_err.log 2>/dev/null; then
+                  TUNNEL_ADDR=$(grep -Eo 'listening at [a-zA-Z0-9._-]+:[0-9]+' tunnel_out.log tunnel_err.log | head -n 1 | awk '{print $3}')
+                  TUNNEL_PROVIDER="Bore"
+                  return 0
+                fi
+                if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                  break
+                fi
+              done
+
+              cleanup_tunnel
+              sleep 1
+            done
+            return 1
+          }
+
+          try_serveo() {
+            echo "[Serveo] Checking if serveo.net:22 is reachable..."
+            if ! timeout 3 bash -c 'echo > /dev/tcp/serveo.net/22' 2>/dev/null; then
+              echo "[Serveo] serveo.net:22 unreachable; skipping."
+              return 1
+            fi
+            rm -f tunnel_out.log tunnel_err.log
+            ssh -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=8 \
+              -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=3 \
+              -R 0:127.0.0.1:3389 \
+              -T serveo.net < /dev/null > tunnel_out.log 2> tunnel_err.log &
+            TUNNEL_PID=$!
+
+            for i in $(seq 1 12); do
+              sleep 1
+              if grep -Eiq 'Forwarding TCP connections from [a-zA-Z0-9._-]+:[0-9]+' tunnel_out.log tunnel_err.log 2>/dev/null; then
+                TUNNEL_ADDR=$(grep -Eio 'Forwarding TCP connections from [a-zA-Z0-9._-]+:[0-9]+' tunnel_out.log tunnel_err.log | head -n 1 | awk '{print $NF}')
+                TUNNEL_PROVIDER="Serveo"
+                return 0
+              fi
+              if grep -Eiq 'unavailable|refused|denied|failed' tunnel_out.log tunnel_err.log 2>/dev/null; then
+                echo "[Serveo] $(cat tunnel_out.log tunnel_err.log 2>/dev/null | tr '\n' ' ' | head -c 200)"
+                break
+              fi
+              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                break
+              fi
+            done
+            cleanup_tunnel
+            return 1
+          }
+
+          start_any_tunnel() {
+            TUNNEL_ADDR=""
+            TUNNEL_PROVIDER=""
+            if try_pinggy "a.pinggy.io" "Pinggy"; then return 0; fi
+            if try_pinggy "free.pinggy.io" "Pinggy-Free"; then return 0; fi
+            if try_bore; then return 0; fi
+            if try_serveo; then return 0; fi
+            return 1
+          }
+
+          echo "Starting resilient TCP tunnel waterfall for port 3389..."
+          if ! start_any_tunnel; then
+            echo "::error::Failed to obtain public TCP tunnel endpoint from all providers (Pinggy, Pinggy-Free, Bore, Serveo)."
+            echo "--- Last stdout ---"
+            cat tunnel_out.log 2>/dev/null || true
+            echo "--- Last stderr ---"
+            cat tunnel_err.log 2>/dev/null || true
+            exit 1
+          fi
+
+          write_banner_and_summary "$TUNNEL_ADDR" "$TUNNEL_PROVIDER" "false"
+          publish_status "$TUNNEL_ADDR" "$TUNNEL_PROVIDER"
+
+          DUR_HOURS="${INPUT_DURATION_HOURS:-4}"
+          case "$DUR_HOURS" in
+            ''|*[!0-9]*) DUR_HOURS=4 ;;
+          esac
+          if [ "$DUR_HOURS" -lt 1 ]; then DUR_HOURS=1; fi
+          if [ "$DUR_HOURS" -gt 6 ]; then DUR_HOURS=6; fi
+          TOTAL_SECONDS=$((DUR_HOURS * 3600))
+          # Leave 3 minutes safety margin at 6h GitHub limit
+          if [ "$TOTAL_SECONDS" -gt 21420 ]; then TOTAL_SECONDS=21420; fi
+
+          echo "Session active! Keeping alive for ${DUR_HOURS}h (${TOTAL_SECONDS}s) with auto-reconnect..."
+          ELAPSED=0
+          while [ "$ELAPSED" -lt "$TOTAL_SECONDS" ]; do
+            if [ -z "$TUNNEL_PID" ] || ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "Tunnel ($TUNNEL_PROVIDER) exited at ${ELAPSED}s. Auto-reconnecting..."
+              cleanup_tunnel
+              if start_any_tunnel; then
+                write_banner_and_summary "$TUNNEL_ADDR" "$TUNNEL_PROVIDER" "true"
+                publish_status "$TUNNEL_ADDR" "$TUNNEL_PROVIDER"
+              else
+                echo "WARNING: Reconnect attempt failed; retrying in 10s..."
+              fi
+            fi
+            sleep 10
+            ELAPSED=$((ELAPSED + 10))
+          done
+
+          cleanup_tunnel
+          rm -f "$ASKPASS_SCRIPT"
